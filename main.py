@@ -4,7 +4,6 @@
 import os
 
 # ================== AYARLAR ==================
-TOKEN = os.getenv("TOKEN", "TU4NjgwODcyMjAyMDExMDM3OA.Gqi_id.wqWTteLjmteAqjdaLHlxFqHqj001TokzEPVe3s")  # Render: Environment sekmesine TOKEN ekle
 PREFIX = os.getenv("PREFIX", "!")
 PREFIXLER = (PREFIX, "V!", "v!")
 SUNUCU_ID = int(os.getenv("SUNUCU_ID", "1586002466275729501"))  # Render Environment'a SUNUCU_ID ekle
