@@ -12,7 +12,7 @@ ALT_YAZI = "Varen Development"  # yanıt kartlarının altındaki imza
 EMOJI_ZIP = "neran-dev-emojiler 2.zip"
 # =============================================
 
-import shlex, urllib.parse, functools, hashlib, unicodedata, secrets, typing
+import gzip, shlex, urllib.parse, functools, hashlib, unicodedata, secrets, typing
 import asyncio, base64, datetime, difflib, html, io, json, random, re, threading, time, zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -608,14 +608,25 @@ async def veri_geri_yukle():
         kanal = await bot.fetch_channel(VERI_KANAL_ID)
         if YENI_BASLANGIC:
             async for m in kanal.history(limit=20):
-                if m.author.id == bot.user.id and m.attachments and m.attachments[0].filename == "veri.json":
-                    veri_birlestir(json.loads(await m.attachments[0].read()))
+                if m.author.id == bot.user.id and m.attachments and m.attachments[0].filename in YEDEK_ADLARI:
+                    ham = await m.attachments[0].read()
+                    veri_birlestir(json.loads(gzip.decompress(ham) if ham[:2] == b"\x1f\x8b" else ham))
                     kaydet()
                     print("Veriler yedekten geri yüklendi.")
                     break
         YEDEK["izinli"] = True  # geri yükleme başarısızsa boş veri yedeğin üzerine yazılmaz
-    except (discord.HTTPException, ValueError) as hata:
+    except (discord.HTTPException, ValueError, OSError) as hata:
         print(f"Veri yedeği okunamadı: {hata!r}")
+
+YEDEK_ADLARI = ("veri.json.gz", "veri.json")
+
+def yedek_paketi(icerik):
+    paket = gzip.compress(icerik, mtime=0)
+    if len(paket) > 8_000_000:  # konuşma dökümleri yedeğe sığmıyorsa çıkar
+        kucuk = json.loads(icerik)
+        kucuk.pop("dokumler", None)
+        paket = gzip.compress(json.dumps(kucuk, ensure_ascii=False).encode(), mtime=0)
+    return paket
 
 async def veri_yedekle():
     if not YEDEK["izinli"] or not VERI.exists():
@@ -625,10 +636,10 @@ async def veri_yedekle():
     if ozet == YEDEK["ozet"]:
         return
     kanal = await bot.fetch_channel(VERI_KANAL_ID)
-    await kanal.send(file=discord.File(io.BytesIO(icerik), "veri.json"))
+    await kanal.send(file=discord.File(io.BytesIO(yedek_paketi(icerik)), "veri.json.gz"))
     YEDEK["ozet"] = ozet
     eskiler = [m async for m in kanal.history(limit=30)
-               if m.author.id == bot.user.id and m.attachments and m.attachments[0].filename == "veri.json"]
+               if m.author.id == bot.user.id and m.attachments and m.attachments[0].filename in YEDEK_ADLARI]
     for m in eskiler[5:]:
         await m.delete()
 
@@ -3237,8 +3248,7 @@ async def log_yaz(guild, tur, baslik, metin, detay, renk=LOG_MAVI, resim=None, i
         e.add_field(name="📋 Mesaj İçeriği", value=f"```\n{icerik[:1000].replace('```', 'ʼʼʼ')}\n```", inline=False)
     if resim:
         e.set_thumbnail(url=resim)
-    D["ayar"]["log_no"] = ayar("log_no", 0) + 1
-    kaydet()
+    D["ayar"]["log_no"] = ayar("log_no", 0) + 1  # bir sonraki kayıtta diske yazılır
     e.set_footer(text=f"{ALT_YAZI} • #{ayar('log_no')}")
     try:
         await kanal.send(embed=e)
@@ -5057,12 +5067,14 @@ FILTRELER = {"yok": ("Filtre yok", ""), "bassboost": ("Bass Boost", "bass=g=12")
     "silenceremove=start_periods=1:start_threshold=-50dB:stop_periods=-1:stop_duration=1:stop_threshold=-50dB")}
 IZINLI_SITELER = ("youtube.com", "www.youtube.com", "music.youtube.com", "m.youtube.com", "youtu.be", "open.spotify.com")
 CALARLAR = {}
+MUZIK_KILIDI = asyncio.Lock()
 
 class Calar:
     def __init__(self, kanal):
         self.kanal, self.kuyruk, self.su_an, self.mesaj = kanal, [], None, None
         self.ses, self.filtre, self.dongu, self.otomatik = 1.0, "yok", "kapali", False
         self.basla, self.gecen, self.yeniden, self.calinanlar = 0, 0, False, []
+        self.hata_serisi = 0
 
     def konum(self):
         return int(self.gecen + (time.time() - self.basla if self.basla else 0))
@@ -5097,7 +5109,7 @@ async def parca_bul(sorgu, isteyen):
     else:
         sorgu = f"ytsearch1:{sorgu[:200]}"
     parca = await asyncio.to_thread(ytdl_al, sorgu)
-    parca["isteyen"] = isteyen
+    parca["isteyen"], parca["alindi"] = isteyen, time.time()
     return parca
 
 def ses_kaynagi(c, konum=0):
@@ -5192,7 +5204,7 @@ class MuzikPaneli(ui.LayoutView):
             await muzik_kapat(i.guild)
 
         async def atla(i):
-            CALARLAR[i.guild.id].dongu = "kapali"
+            CALARLAR[i.guild.id].dongu, CALARLAR[i.guild.id].basla = "kapali", 0
             i.guild.voice_client.stop()
             await i.response.send_message(T("Atlandı.", "Skipped."), ephemeral=True)
 
@@ -5220,6 +5232,18 @@ async def muzik_kapat(guild):
             pass
 
 async def siradaki(guild):
+    async with MUZIK_KILIDI:
+        await _siradaki(guild)
+
+async def adresi_tazele(parca):
+    """YouTube ses adresleri birkaç saat sonra geçersiz olur."""
+    if time.time() - parca.get("alindi", 0) > 3600 and parca.get("sayfa", "").startswith("https://"):
+        try:
+            parca.update(await parca_bul(parca["sayfa"], parca["isteyen"]))
+        except Exception as hata:
+            print("Adres yenilenemedi:", hata)
+
+async def _siradaki(guild):
     c, vc = CALARLAR.get(guild.id), guild.voice_client
     if not c or not vc or vc.is_playing() or vc.is_paused():
         return
@@ -5228,6 +5252,14 @@ async def siradaki(guild):
         c.yeniden, konum = False, int(c.gecen)
     else:
         onceki = c.su_an
+        if onceki:  # şarkı hemen bittiyse çalınamıyor demektir
+            kisa = c.basla and time.time() - c.basla < 3 and onceki["sure"] > 10
+            c.hata_serisi = c.hata_serisi + 1 if kisa else 0
+        if c.hata_serisi >= 3:
+            c.hata_serisi, c.su_an, c.dongu, c.otomatik = 0, None, "kapali", False
+            c.kuyruk.clear()
+            return await c.kanal.send(T("Şarkılar arka arkaya çalınamadı, müzik durduruldu.",
+                                        "Songs failed repeatedly, playback stopped."))
         if onceki and c.dongu == "parca":
             c.kuyruk.insert(0, onceki)
         elif onceki and c.dongu == "kuyruk":
@@ -5246,6 +5278,7 @@ async def siradaki(guild):
             return
         c.su_an, c.gecen = c.kuyruk.pop(0), 0
         c.calinanlar = (c.calinanlar + [c.su_an["sayfa"]])[-30:]
+    await adresi_tazele(c.su_an)
     dongu = asyncio.get_running_loop()
 
     def bitti(hata):
@@ -5267,6 +5300,20 @@ async def siradaki(guild):
             pass
         c.mesaj = await c.kanal.send(view=MuzikPaneli(guild), file=await muzik_resmi(c))
 
+@bot.listen("on_voice_state_update")
+async def muzik_ses_durumu(uye, once, sonra):
+    g = uye.guild
+    if g.id != SUNUCU_ID or g.id not in CALARLAR:
+        return
+    if uye.id == bot.user.id and once.channel and not sonra.channel:
+        return await muzik_kapat(g)
+    vc = g.voice_client
+    if vc and once.channel == vc.channel and not any(not m.bot for m in vc.channel.members):
+        await asyncio.sleep(60)
+        vc = g.voice_client
+        if vc and not any(not m.bot for m in vc.channel.members):
+            await muzik_kapat(g)
+
 @bot.command(name="oynat", aliases=["play", "p"])
 async def m_oynat(ctx, *, sarki: str):
     if not ctx.author.voice:
@@ -5286,7 +5333,8 @@ async def m_oynat(ctx, *, sarki: str):
             return await ctx.send(T("Şarkı alınamadı (YouTube bu sunucuyu engelliyor olabilir).",
                                     "Could not fetch the song (YouTube may be blocking this server)."))
     try:
-        vc = ctx.guild.voice_client or await ctx.author.voice.channel.connect(self_deaf=True)
+        async with MUZIK_KILIDI:  # iki kişi aynı anda yazarsa tek bağlantı kurulur
+            vc = ctx.guild.voice_client or await ctx.author.voice.channel.connect(self_deaf=True)
     except (discord.ClientException, asyncio.TimeoutError, RuntimeError) as hata:
         print("Ses bağlantısı:", repr(hata))
         return await ctx.send(T("Ses kanalına bağlanılamadı.", "Could not connect to voice."))
@@ -5324,7 +5372,7 @@ async def m_devam(ctx):
 @bot.command(name="atla", aliases=["skip", "s"])
 async def m_atla(ctx):
     if c := await muzik_hazir(ctx):
-        c.dongu = "kapali"
+        c.dongu, c.basla = "kapali", 0
         ctx.guild.voice_client.stop()
         await ctx.send(T("Atlandı.", "Skipped."))
 
